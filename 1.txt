@@ -1,0 +1,106 @@
+import streamlit as st
+from TTS.api import TTS
+from pydub import AudioSegment
+from pydub.effects import speedup
+import tempfile
+import os
+import re
+import numpy as np
+
+st.set_page_config(page_title="Advanced Text-to-Speech App with Voice Masking", layout="centered")
+st.title("Advanced Text-to-Speech with Chunking, Smooth Merge & Voice Masking")
+
+@st.cache_resource
+def load_model(model_name):
+    return TTS(model_name=model_name)
+
+def split_text(text, max_len=2500, overlap=150):
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    chunks = []
+    cur = ""
+    for s in sentences:
+        if len(cur) + len(s) + 1 > max_len:
+            chunks.append(cur.strip())
+            cur = cur[-overlap:] + " " + s if overlap < len(cur) else s
+        else:
+            cur += (" " if cur else "") + s
+    if cur:
+        chunks.append(cur.strip())
+    return chunks
+
+model_options = {
+    "English (VCTK)": "tts_models/en/vctk/vits",
+    "English (LJSpeech)": "tts_models/en/ljspeech/tacotron2-DDC",
+    "English (Glow TTS)": "tts_models/en/ljspeech/glow-tts",
+}
+
+model_choice = st.selectbox("Select Voice Model:", list(model_options.keys()))
+tts = load_model(model_options[model_choice])
+
+text = st.text_area("Enter text to convert to speech:", height=250)
+
+crossfade_duration_ms = st.slider("Crossfade duration between chunks (ms)", 0, 1000, 300)
+
+def post_process_audio(audio_segment):
+    # Speed up ~5%
+    audio_sped = speedup(audio_segment, playback_speed=1.05)
+    # Pitch shift approx +1 semitone via resampling
+    new_sample_rate = int(audio_sped.frame_rate * 1.059)
+    pitched = audio_sped._spawn(audio_sped.raw_data, overrides={'frame_rate': new_sample_rate})
+    pitched = pitched.set_frame_rate(audio_sped.frame_rate)
+    # Add very low volume white noise
+    duration_ms = len(pitched)
+    noise = AudioSegment(
+        (np.random.randn(duration_ms * pitched.frame_rate // 1000) * 32767).astype(np.int16).tobytes(),
+        frame_rate=pitched.frame_rate,
+        sample_width=pitched.sample_width,
+        channels=pitched.channels
+    )
+    noise = noise - 40  # very low volume
+    final_audio = pitched.overlay(noise)
+    return final_audio
+
+def generate_audio(text_input):
+    chunks = split_text(text_input, max_len=2500, overlap=150)
+    st.write(f"Text split into {len(chunks)} chunk(s) for processing.")
+
+    tmp_dir = tempfile.mkdtemp()
+    chunk_files = []
+
+    for idx, chunk in enumerate(chunks):
+        chunk_path = os.path.join(tmp_dir, f"chunk_{idx:03d}.wav")
+        tts.tts_to_file(text=chunk, file_path=chunk_path)
+        chunk_files.append(chunk_path)
+        st.write(f"Generated chunk {idx + 1} / {len(chunks)}")
+
+    combined = AudioSegment.empty()
+    for i, f in enumerate(chunk_files):
+        seg = AudioSegment.from_file(f)
+        if i == 0:
+            combined = seg
+        else:
+            combined = combined.append(seg, crossfade=crossfade_duration_ms)
+
+    processed_audio = post_process_audio(combined)
+
+    output_path = os.path.join(tmp_dir, "final_output.mp3")
+    processed_audio.export(output_path, format="mp3")
+    return output_path
+
+if st.button("Generate Voiceover"):
+    if not text.strip():
+        st.warning("Please enter some text to generate voiceover.")
+    else:
+        with st.spinner("Generating voiceover... Please wait."):
+            audio_file_path = generate_audio(text)
+            st.success("Voiceover generated successfully!")
+
+            audio_bytes = open(audio_file_path, "rb").read()
+            st.audio(audio_bytes, format="audio/mp3")
+
+            st.download_button(
+                label="Download Voiceover (MP3)",
+                data=audio_bytes,
+                file_name="voiceover.mp3",
+                mime="audio/mpeg"
+            )
